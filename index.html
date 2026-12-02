@@ -157,13 +157,27 @@
       "Muatan Lokal": { icon: "fa-landmark", bg: "bg-cyan-100 text-cyan-700" }
     };
 
+    /**
+     * Memastikan URL API yang tersimpan di localStorage valid (berakhiran /exec).
+     * Jika tidak valid atau korup, otomatis kembali ke DEFAULT_WEB_APP_URL.
+     */
+    function getValidApiUrl() {
+      const saved = (localStorage.getItem("KSE_API_URL") || "").trim();
+      if (/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/i.test(saved)) {
+        return saved;
+      }
+      localStorage.removeItem("KSE_API_URL");
+      return DEFAULT_WEB_APP_URL;
+    }
+
     const STATE = {
-      apiUrl: localStorage.getItem("KSE_API_URL") || DEFAULT_WEB_APP_URL,
+      apiUrl: getValidApiUrl(),
       routeClass: null,
       view: "LANDING",
       subTab: "dashboard",
       token: localStorage.getItem("KSE_TOKEN") || "",
       user: JSON.parse(localStorage.getItem("KSE_USER") || "null"),
+      serverConnected: null,
       bootstrap: {
         settings: {
           NAMA_APLIKASI: "KESILIR SMART EXAM",
@@ -186,43 +200,122 @@
       studentResults: [],
       activeExam: null,
       lastExamResult: null,
-      adminData: { stats: null, charts: null, staff: [], students: [], questions: [], exams: [], results: [], violations: [], logs: [] },
       teacherData: { stats: null, allowedClasses: [], students: [], questions: [], exams: [], results: [], violations: [] },
+      adminData: { stats: null, charts: null, staff: [], students: [], questions: [], exams: [], results: [], violations: [], logs: [] },
       parsedImportQuestions: [],
+      importInputMode: "KETIK",
+      manualBulkDraftText: "",
       chartInstances: {}
     };
 
     /**
-     * ============================================================================
-     * ROUTING URL KHUSUS KELAS (/kelas-1 s/d /kelas-6)
-     * ============================================================================
+     * Mendeteksi kelas dari pathname (/kelas-1..6), query (?kelas=1..6), atau hash (#/kelas-1..6)
      */
-    function detectRouteFromUrl() {
-      const path = window.location.pathname.toLowerCase().replace(/\/+$/, "");
-      const hash = window.location.hash.toLowerCase();
-      const params = new URLSearchParams(window.location.search);
+    function detectRouteClass() {
+      const params = new URLSearchParams(window.location.search || "");
+      const qKelas = (params.get("kelas") || "").trim();
+      if (qKelas) {
+        return /^[1-6]$/.test(qKelas) ? qKelas : "INVALID";
+      }
 
-      if (path === "" || path === "/" || path === "/index.html") {
-        const qKelas = params.get("kelas");
-        if (qKelas) {
-          if (/^[1-6]$/.test(qKelas)) return qKelas;
-          return "INVALID";
-        }
-        if (hash.startsWith("#/kelas-")) {
-          const hk = hash.replace("#/kelas-", "");
-          return /^[1-6]$/.test(hk) ? hk : "INVALID";
-        }
+      const hash = (window.location.hash || "").toLowerCase().trim();
+      if (hash.startsWith("#/kelas-") || hash.startsWith("#kelas-")) {
+        const hk = hash.replace(/^#\/?kelas-/, "").replace(/\/$/, "");
+        return /^[1-6]$/.test(hk) ? hk : "INVALID";
+      }
+
+      const path = (window.location.pathname || "/").toLowerCase().replace(/\/+$/, "") || "/";
+      if (path === "/" || path === "/index.html") {
         return null;
       }
 
       const match = path.match(/^\/kelas-([a-z0-9-]+)$/);
       if (match) {
         const num = match[1];
-        if (/^[1-6]$/.test(num)) return num;
-        return "INVALID";
+        return /^[1-6]$/.test(num) ? num : "INVALID";
       }
 
       return "INVALID";
+    }
+
+    async function initApp() {
+      STATE.routeClass = detectRouteClass();
+
+      if (STATE.routeClass === "INVALID") {
+        STATE.view = "INVALID_ROUTE";
+        render();
+        return;
+      }
+
+      const bootRes = await apiCall(
+        "getPublicBootstrap",
+        { kelas: STATE.routeClass || "" },
+        { loadingText: STATE.routeClass ? "Memuat Portal Kelas " + STATE.routeClass + "..." : "Memuat Aplikasi..." }
+      );
+
+      if (bootRes && bootRes.success) {
+        STATE.serverConnected = true;
+        STATE.bootstrap.settings = Object.assign({}, STATE.bootstrap.settings, bootRes.settings || {});
+        STATE.bootstrap.logoDataUrl = bootRes.logoDataUrl || "";
+        STATE.bootstrap.classes = bootRes.classes || [];
+        STATE.bootstrap.subjects = bootRes.subjects || [];
+        STATE.bootstrap.announcements = bootRes.announcements || [];
+        STATE.bootstrap.students = bootRes.students || [];
+      } else {
+        STATE.serverConnected = false;
+      }
+
+      if (STATE.routeClass) {
+        if (STATE.token && STATE.user && STATE.user.role === "SISWA" && String(STATE.user.kelas) === String(STATE.routeClass)) {
+          STATE.view = "STUDENT_DASHBOARD";
+          await loadStudentDashboardData();
+        } else {
+          STATE.view = "STUDENT_LOGIN";
+        }
+        render();
+        return;
+      }
+
+      if (STATE.token && STATE.user) {
+        if (STATE.user.role === "SISWA") {
+          STATE.view = "STUDENT_DASHBOARD";
+          await loadStudentDashboardData();
+          render();
+          return;
+        }
+        if (STATE.user.role === "GURU") {
+          STATE.view = "TEACHER_DASHBOARD";
+          await loadTeacherDashboardData();
+          render();
+          return;
+        }
+        if (STATE.user.role === "ADMIN" || STATE.user.role === "SUPER_ADMIN") {
+          STATE.view = "ADMIN_DASHBOARD";
+          await loadAdminDashboardData();
+          render();
+          return;
+        }
+      }
+
+      STATE.view = "LANDING";
+      render();
+    }
+
+    function logoutUser(redirectHome = true) {
+      stopExamTimers();
+      STATE.token = "";
+      STATE.user = null;
+      STATE.activeExam = null;
+      localStorage.removeItem("KSE_TOKEN");
+      localStorage.removeItem("KSE_USER");
+      if (redirectHome) {
+        if (STATE.routeClass && /^[1-6]$/.test(STATE.routeClass)) {
+          STATE.view = "STUDENT_LOGIN";
+          render();
+        } else {
+          navigateToHome();
+        }
+      }
     }
 
     function navigateToClass(kelasNum) {
@@ -252,25 +345,97 @@
      * API CLIENT (GOOGLE APPS SCRIPT WEB APP)
      * ============================================================================
      */
+    function diagnoseHtmlResponse(rawText) {
+      const lower = String(rawText || "").toLowerCase();
+      const titleMatch = String(rawText || "").match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const title = titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim() : "";
+
+      if (lower.includes("kesilir smart exam")) {
+        return "URL API mengarah ke halaman web sendiri (bukan URL /exec Google Apps Script).";
+      }
+      if (lower.includes("accounts.google.com") || lower.includes("servicelogin") || lower.includes("sign in") || lower.includes("masuk - akun google")) {
+        return "Google Apps Script meminta login. Buat 'New deployment' baru dengan Execute as: Me dan Who has access: Anyone.";
+      }
+      if (lower.includes("script function not found")) {
+        return "Fungsi doPost/doGet belum ditemukan pada versi deployment aktif. Pastikan Code.gs sudah disimpan lalu deploy versi baru.";
+      }
+      if (lower.includes("sorry, unable to open the file") || lower.includes("page not found") || lower.includes("tidak ditemukan")) {
+        return "URL Deployment Web App tidak aktif/tidak ditemukan. Buat 'New deployment' di Apps Script dan perbarui URL /exec.";
+      }
+      if (lower.includes("authorization is required") || lower.includes("otorisasi")) {
+        return "Otorisasi skrip diperlukan. Jalankan ulang fungsi setupDatabase di Google Apps Script lalu deploy versi baru.";
+      }
+      return title
+        ? `Server mengembalikan halaman HTML (${title}), bukan JSON. Pastikan URL /exec dan versi deployment Apps Script sudah benar.`
+        : "Server mengembalikan HTML, bukan JSON. Periksa URL Web App (/exec) dan pastikan deployment Apps Script versi terbaru aktif.";
+    }
+
+    async function parseGasResponse(res) {
+      if (!res.ok) {
+        throw new Error("HTTP Error " + res.status);
+      }
+      const rawText = await res.text();
+      const trimmed = rawText.trim();
+      if (!trimmed) {
+        throw new Error("Respon server kosong.");
+      }
+      if (trimmed.startsWith("<")) {
+        console.error("[KESILIR API HTML RESPONSE]:", trimmed.slice(0, 600));
+        const err = new Error(diagnoseHtmlResponse(trimmed));
+        err.isHtmlResponse = true;
+        throw err;
+      }
+      try {
+        return JSON.parse(trimmed);
+      } catch (parseErr) {
+        console.error("[KESILIR API INVALID JSON]:", trimmed.slice(0, 600));
+        throw new Error("Format respon server tidak valid.");
+      }
+    }
+
     async function apiCall(action, data = {}, options = {}) {
       const { silent = false, loadingText = "Menghubungkan ke server..." } = options;
       if (!silent) showLoader(loadingText);
 
       try {
-        const res = await fetch(STATE.apiUrl, {
-          method: "POST",
-          body: JSON.stringify({
-            action: action,
-            token: STATE.token,
-            data: data
-          })
-        });
-
-        if (!res.ok) {
-          throw new Error("HTTP Error " + res.status);
+        let json;
+        try {
+          const res = await fetch(STATE.apiUrl, {
+            method: "POST",
+            mode: "cors",
+            credentials: "omit",
+            redirect: "follow",
+            cache: "no-store",
+            headers: {
+              "Content-Type": "text/plain;charset=utf-8"
+            },
+            body: JSON.stringify({
+              action: action,
+              token: STATE.token,
+              data: data
+            })
+          });
+          json = await parseGasResponse(res);
+        } catch (postErr) {
+          // Fallback GET otomatis khusus endpoint pembacaan awal bila POST terhambat redirect/HTML
+          if (action === "getPublicBootstrap" || action === "ping") {
+            const qs = new URLSearchParams({
+              action: action,
+              data: JSON.stringify(data || {})
+            });
+            const getRes = await fetch(STATE.apiUrl + "?" + qs.toString(), {
+              method: "GET",
+              mode: "cors",
+              credentials: "omit",
+              redirect: "follow",
+              cache: "no-store"
+            });
+            json = await parseGasResponse(getRes);
+          } else {
+            throw postErr;
+          }
         }
 
-        const json = await res.json();
         if (json.authError) {
           logoutUser(false);
           showToast(json.message || "Sesi berakhir, silakan masuk kembali.", "warning");
@@ -343,72 +508,19 @@
         .replace(/'/g, "&#039;");
     }
 
-    /**
-     * ============================================================================
-     * INISIALISASI APLIKASI
-     * ============================================================================
-     */
-    async function initApp() {
-      STATE.routeClass = detectRouteFromUrl();
-
-      if (STATE.routeClass === "INVALID") {
-        STATE.view = "INVALID_ROUTE";
-        render();
-        return;
-      }
-
-      const bootRes = await apiCall(
-        "getPublicBootstrap",
-        { kelas: STATE.routeClass || "" },
-        { loadingText: "Menyiapkan KESILIR SMART EXAM..." }
-      );
-
-      if (bootRes && bootRes.success) {
-        STATE.bootstrap = {
-          settings: bootRes.settings || STATE.bootstrap.settings,
-          logoDataUrl: bootRes.logoDataUrl || "",
-          classes: bootRes.classes || [],
-          subjects: bootRes.subjects || [],
-          announcements: bootRes.announcements || [],
-          students: bootRes.students || []
-        };
-      }
-
-      if (STATE.token && STATE.user) {
-        if (STATE.user.role === "SISWA") {
-          if (STATE.routeClass && String(STATE.user.kelas) !== String(STATE.routeClass)) {
-            logoutUser(false);
-            STATE.view = "STUDENT_LOGIN";
-          } else {
-            STATE.view = "STUDENT_DASHBOARD";
-            await loadStudentDashboardData();
-          }
-        } else if (STATE.user.role === "GURU") {
-          STATE.view = "TEACHER_DASHBOARD";
-          await loadTeacherDashboardData();
-        } else if (STATE.user.role === "ADMIN" || STATE.user.role === "SUPER_ADMIN") {
-          STATE.view = "ADMIN_DASHBOARD";
-          await loadAdminDashboardData();
-        }
-      } else if (STATE.routeClass) {
-        STATE.view = "STUDENT_LOGIN";
-      } else {
-        STATE.view = "LANDING";
-      }
-
-      render();
-    }
-
-    function logoutUser(reloadLanding = true) {
-      stopExamTimers();
-      STATE.token = "";
-      STATE.user = null;
-      STATE.activeExam = null;
-      localStorage.removeItem("KSE_TOKEN");
-      localStorage.removeItem("KSE_USER");
-      if (reloadLanding) {
-        STATE.view = STATE.routeClass ? "STUDENT_LOGIN" : "LANDING";
-        render();
+    function copyTextToClipboard(text, successMessage = "Tautan berhasil disalin!") {
+      try {
+        const tempInput = document.createElement("textarea");
+        tempInput.value = text;
+        tempInput.style.position = "fixed";
+        tempInput.style.opacity = "0";
+        document.body.appendChild(tempInput);
+        tempInput.select();
+        document.execCommand("copy");
+        document.body.removeChild(tempInput);
+        showToast(successMessage, "success");
+      } catch (err) {
+        showToast("Gagal menyalin tautan secara otomatis.", "error");
       }
     }
 
@@ -698,8 +810,66 @@
               <i class="fa-solid fa-right-to-bracket mr-2"></i> Masuk ke Dashboard
             </button>
           </form>
+          <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
+            <button type="button" onclick="testServerConnection()" class="text-brand-blue font-bold hover:underline">
+              <i class="fa-solid fa-plug-circle-check mr-1"></i> Uji Koneksi Server
+            </button>
+            <button type="button" onclick="openApiConfigModal()" class="text-slate-500 font-bold hover:text-brand-navy">
+              <i class="fa-solid fa-link mr-1"></i> Ganti URL Web App
+            </button>
+          </div>
         </div>
       `);
+    }
+
+    async function testServerConnection() {
+      const res = await apiCall("ping", {}, { loadingText: "Menguji koneksi ke Google Apps Script..." });
+      if (res && res.success) {
+        showToast("Koneksi ke server Google Apps Script BERHASIL!", "success");
+      }
+    }
+
+    function openApiConfigModal() {
+      openModal(`
+        <div class="p-6 space-y-4">
+          <div>
+            <h3 class="font-kids text-lg font-black text-brand-navy">Konfigurasi URL Web App Apps Script</h3>
+            <p class="text-xs text-slate-500 mt-1">Jika Anda membuat <strong>New Deployment</strong> baru di Google Apps Script, tempel URL barunya (berakhiran <code>/exec</code>) di sini.</p>
+          </div>
+          <form onsubmit="saveCustomApiUrl(event)" class="space-y-3">
+            <input type="url" id="custom-api-url" required value="${escapeHtml(STATE.apiUrl)}" placeholder="https://script.google.com/macros/s/.../exec" class="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-xs font-mono" />
+            <div class="flex gap-2">
+              <button type="button" onclick="resetDefaultApiUrl()" class="px-3 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold">Reset Default</button>
+              <button type="submit" class="flex-1 py-2.5 rounded-xl bg-brand-navy text-white text-xs font-extrabold">Simpan & Uji Koneksi</button>
+            </div>
+          </form>
+        </div>
+      `);
+    }
+
+    async function saveCustomApiUrl(e) {
+      e.preventDefault();
+      const val = document.getElementById("custom-api-url").value.trim();
+      if (!/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/i.test(val)) {
+        showToast("URL harus format Google Apps Script Web App yang berakhiran /exec.", "warning");
+        return;
+      }
+      STATE.apiUrl = val;
+      localStorage.setItem("KSE_API_URL", val);
+      closeModal();
+      const res = await apiCall("ping", {}, { loadingText: "Menguji URL Web App baru..." });
+      if (res && res.success) {
+        showToast("URL Web App terhubung! Memuat ulang aplikasi...", "success");
+        await initApp();
+      }
+    }
+
+    async function resetDefaultApiUrl() {
+      localStorage.removeItem("KSE_API_URL");
+      STATE.apiUrl = DEFAULT_WEB_APP_URL;
+      closeModal();
+      showToast("URL dikembalikan ke default.", "info");
+      await initApp();
     }
 
     async function handleStaffLoginSubmit(e) {
@@ -768,20 +938,20 @@
                 <h2 class="font-kids ${isLowerGrade ? "text-2xl sm:text-3xl" : "text-xl sm:text-2xl"} font-black text-brand-navy">
                   Halo Anak Hebat Kelas ${kls}! 👋
                 </h2>
-                <p class="text-slate-600 ${isLowerGrade ? "text-base" : "text-sm"} mt-1">
-                  Cari dan klik <strong>Nama Kamu</strong> di bawah ini untuk masuk ke ruang ujian.
-                </p>
-              </div>
-
-              <div class="max-w-md mx-auto mb-6 relative">
-                <i class="fa-solid fa-magnifying-glass absolute left-4 top-1/2 -translate-y-1/2 text-slate-400"></i>
-                <input
-                  type="text"
-                  id="student-search-input"
-                  oninput="filterStudentLoginCards(this.value)"
-                  placeholder="Ketik namamu di sini..."
-                  class="w-full pl-11 pr-4 ${isLowerGrade ? "py-4 text-lg" : "py-3 text-base"} rounded-2xl border-2 border-sky-200 focus:border-brand-blue outline-none font-kids font-bold"
-                />
+              <div class="max-w-md mx-auto mb-6 flex gap-2">
+                <div class="relative flex-1">
+                  <i class="fa-solid fa-magnifying-glass absolute left-4 top-1/2 -translate-y-1/2 text-slate-400"></i>
+                  <input
+                    type="text"
+                    id="student-search-input"
+                    oninput="filterStudentLoginCards(this.value)"
+                    placeholder="Ketik namamu di sini..."
+                    class="w-full pl-11 pr-4 ${isLowerGrade ? "py-4 text-lg" : "py-3 text-base"} rounded-2xl border-2 border-sky-200 focus:border-brand-blue outline-none font-kids font-bold"
+                  />
+                </div>
+                <button onclick="initApp()" class="px-4 rounded-2xl bg-brand-sky hover:bg-sky-200 text-brand-navy font-extrabold text-xs shrink-0" title="Muat Ulang Daftar Siswa">
+                  <i class="fa-solid fa-rotate mr-1"></i> Muat Ulang
+                </button>
               </div>
 
               <div id="student-cards-grid">
@@ -2736,24 +2906,48 @@
 
     /* --- C. DATA KELAS & MATA PELAJARAN --- */
     function renderClassesManagementSection() {
-      const classes = STATE.bootstrap.classes || [];
+      const classes = STATE.bootstrap.classes && STATE.bootstrap.classes.length
+        ? STATE.bootstrap.classes
+        : [
+            { ID_KELAS: "KLS-1", KODE_KELAS: "I", NAMA_KELAS: "Kelas 1", FASE: "Fase A" },
+            { ID_KELAS: "KLS-2", KODE_KELAS: "II", NAMA_KELAS: "Kelas 2", FASE: "Fase A" },
+            { ID_KELAS: "KLS-3", KODE_KELAS: "III", NAMA_KELAS: "Kelas 3", FASE: "Fase B" },
+            { ID_KELAS: "KLS-4", KODE_KELAS: "IV", NAMA_KELAS: "Kelas 4", FASE: "Fase B" },
+            { ID_KELAS: "KLS-5", KODE_KELAS: "V", NAMA_KELAS: "Kelas 5", FASE: "Fase C" },
+            { ID_KELAS: "KLS-6", KODE_KELAS: "VI", NAMA_KELAS: "Kelas 6", FASE: "Fase C" }
+          ];
       return `
         <div class="bg-white rounded-3xl p-5 shadow-md border border-sky-100 space-y-4">
-          <h3 class="font-kids font-black text-brand-navy text-base">Data Kelas & Link Portal Siswa</h3>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="font-kids font-black text-brand-navy text-base">Data Kelas & Link Portal Siswa</h3>
+              <p class="text-xs text-slate-500">Klik tautan di bawah untuk langsung membuka halaman login siswa masing-masing kelas, atau salin link untuk dibagikan ke grup WhatsApp wali murid.</p>
+            </div>
+          </div>
           <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
             ${classes.map(c => {
               const num = c.ID_KELAS.replace("KLS-", "");
-              const link = window.location.origin + "/kelas-" + num;
+              const prettyLink = window.location.origin + "/kelas-" + num;
+              const directSafeLink = window.location.origin + "/?kelas=" + num;
               return `
-                <div class="p-4 rounded-2xl bg-sky-50 border border-sky-200 space-y-2">
+                <div class="p-4 rounded-2xl bg-sky-50 border-2 border-sky-200 hover:border-brand-blue transition space-y-3">
                   <div class="flex items-center justify-between">
                     <span class="font-kids font-black text-brand-navy text-lg">${escapeHtml(c.NAMA_KELAS)} (${escapeHtml(c.KODE_KELAS)})</span>
                     <span class="px-2.5 py-0.5 rounded-full bg-white text-brand-blue text-xs font-extrabold">${escapeHtml(c.FASE)}</span>
                   </div>
-                  <p class="text-xs text-slate-600">Link Khusus Siswa:</p>
-                  <div class="flex items-center gap-1.5">
-                    <input type="text" readonly value="${escapeHtml(link)}" class="w-full px-2.5 py-1.5 rounded-lg bg-white border border-sky-200 text-[11px] font-mono text-slate-700" />
-                    <button onclick="navigator.clipboard.writeText('${escapeHtml(link)}'); showToast('Link Kelas ${num} disalin!', 'success')" class="px-2.5 py-1.5 rounded-lg bg-brand-navy text-white text-xs"><i class="fa-solid fa-copy"></i></button>
+                  <div class="space-y-1">
+                    <p class="text-[11px] font-bold text-slate-500">Link Khusus Siswa (Klik untuk Membuka):</p>
+                    <a href="${escapeHtml(directSafeLink)}" target="_blank" rel="noopener noreferrer" class="block px-3 py-2 rounded-xl bg-white border border-sky-200 hover:border-brand-blue text-xs font-mono font-bold text-brand-blue hover:text-brand-navy underline truncate" title="Buka Portal ${escapeHtml(c.NAMA_KELAS)}">
+                      <i class="fa-solid fa-arrow-up-right-from-square mr-1"></i>${escapeHtml(prettyLink)}
+                    </a>
+                  </div>
+                  <div class="flex items-center gap-2 pt-1">
+                    <a href="${escapeHtml(directSafeLink)}" target="_blank" rel="noopener noreferrer" class="flex-1 py-2 px-3 rounded-xl bg-brand-green hover:bg-emerald-600 text-white text-xs font-extrabold text-center shadow-sm transition">
+                      <i class="fa-solid fa-door-open mr-1"></i> Buka Portal
+                    </a>
+                    <button type="button" onclick="copyTextToClipboard('${escapeHtml(directSafeLink)}', 'Link Kelas ${num} berhasil disalin!')" class="py-2 px-3 rounded-xl bg-brand-navy hover:bg-brand-blue text-white text-xs font-extrabold transition" title="Salin Link Siswa">
+                      <i class="fa-solid fa-copy mr-1"></i> Salin
+                    </button>
                   </div>
                 </div>
               `;
@@ -2766,70 +2960,247 @@
     function renderSubjectsManagementSection() {
       const subjects = STATE.bootstrap.subjects || [];
       return `
-        <div class="bg-white rounded-3xl p-5 shadow-md border border-sky-100 space-y-4">
-          <div class="flex items-center justify-between">
-            <h3 class="font-kids font-black text-brand-navy text-base">Daftar Mata Pelajaran</h3>
-            <button onclick="openAddSubjectModal()" class="px-4 py-2 rounded-xl bg-brand-navy text-white text-xs font-extrabold">
-              <i class="fa-solid fa-plus mr-1"></i> Tambah Mapel
-            </button>
-          </div>
-          <div class="grid sm:grid-cols-2 md:grid-cols-3 gap-3">
-            ${subjects.map(m => `
-              <div class="p-3.5 rounded-2xl border border-slate-200 flex items-center justify-between">
-                <div>
-                  <span class="text-[10px] font-extrabold text-brand-blue uppercase">${escapeHtml(m.KODE_MAPEL)} • ${escapeHtml(m.KELOMPOK)}</span>
-                  <p class="font-kids font-black text-brand-navy">${escapeHtml(m.NAMA_MAPEL)}</p>
-                </div>
-                <span class="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-xs font-bold">${escapeHtml(m.STATUS)}</span>
+        <div class="grid lg:grid-cols-12 gap-5">
+          <div class="lg:col-span-5 bg-white rounded-3xl p-5 shadow-md border border-sky-100">
+            <h3 class="font-kids font-black text-brand-navy text-base mb-3">Tambah Mata Pelajaran Baru</h3>
+            <form onsubmit="submitSubjectForm(event)" class="space-y-3">
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Kode Mapel</label>
+                <input type="text" id="sub-kode" required placeholder="Contoh: BJAWA" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-bold uppercase" />
               </div>
-            `).join("")}
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Nama Mata Pelajaran</label>
+                <input type="text" id="sub-nama" required placeholder="Contoh: Bahasa Jawa" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-bold" />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1">Kelompok</label>
+                <select id="sub-kelompok" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-bold">
+                  <option value="Wajib">Wajib</option>
+                  <option value="Pilihan">Pilihan</option>
+                  <option value="Muatan Lokal">Muatan Lokal</option>
+                </select>
+              </div>
+              <button type="submit" class="w-full py-3 rounded-2xl bg-brand-navy text-white text-xs font-extrabold shadow">
+                Simpan Mata Pelajaran
+              </button>
+            </form>
+          </div>
+          <div class="lg:col-span-7 bg-white rounded-3xl p-5 shadow-md border border-sky-100 space-y-3">
+            <h3 class="font-kids font-black text-brand-navy text-base">Daftar Mata Pelajaran Aktif (${subjects.length})</h3>
+            <div class="overflow-x-auto">
+              <table class="w-full text-xs text-left">
+                <thead class="bg-brand-sky text-brand-navy uppercase font-extrabold">
+                  <tr>
+                    <th class="py-2.5 px-3 rounded-l-xl">Kode</th>
+                    <th class="py-2.5 px-3">Nama Mata Pelajaran</th>
+                    <th class="py-2.5 px-3">Kelompok</th>
+                    <th class="py-2.5 px-3 rounded-r-xl">Status</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${subjects.map(m => `
+                    <tr>
+                      <td class="py-2.5 px-3 font-mono font-bold text-brand-blue">${escapeHtml(m.KODE_MAPEL)}</td>
+                      <td class="py-2.5 px-3 font-bold text-brand-navy">${escapeHtml(m.NAMA_MAPEL)}</td>
+                      <td class="py-2.5 px-3">${escapeHtml(m.KELOMPOK)}</td>
+                      <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold">${escapeHtml(m.STATUS)}</span></td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       `;
     }
 
-    function openAddSubjectModal() {
-      openModal(`
-        <div class="p-6">
-          <h3 class="font-kids text-xl font-black text-brand-navy mb-4">Tambah Mata Pelajaran</h3>
-          <form onsubmit="submitAddSubject(event)" class="space-y-3.5">
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Kode Mapel (Singkat)</label>
-              <input type="text" id="mp-kode" required placeholder="Contoh: BJAWA" class="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold uppercase" />
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Nama Mata Pelajaran</label>
-              <input type="text" id="mp-nama" required placeholder="Contoh: Bahasa Jawa" class="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold" />
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Kelompok</label>
-              <select id="mp-kelompok" class="w-full px-3.5 py-2.5 rounded-xl border-2 border-slate-200 text-sm font-bold">
-                <option value="Wajib">Wajib</option>
-                <option value="Muatan Lokal">Muatan Lokal</option>
-                <option value="Pilihan">Pilihan</option>
-              </select>
-            </div>
-            <div class="flex gap-2 pt-2">
-              <button type="button" onclick="closeModal()" class="flex-1 py-2.5 rounded-xl bg-slate-100 font-bold text-sm">Batal</button>
-              <button type="submit" class="flex-1 py-2.5 rounded-xl bg-brand-navy text-white font-bold text-sm">Simpan</button>
-            </div>
-          </form>
-        </div>
-      `);
-    }
-
-    async function submitAddSubject(e) {
+    async function submitSubjectForm(e) {
       e.preventDefault();
       const res = await apiCall("saveSubject", {
-        KODE_MAPEL: document.getElementById("mp-kode").value.trim(),
-        NAMA_MAPEL: document.getElementById("mp-nama").value.trim(),
-        KELOMPOK: document.getElementById("mp-kelompok").value,
+        KODE_MAPEL: document.getElementById("sub-kode").value.trim(),
+        NAMA_MAPEL: document.getElementById("sub-nama").value.trim(),
+        KELOMPOK: document.getElementById("sub-kelompok").value,
         STATUS: "AKTIF"
       });
       if (res && res.success) {
-        closeModal();
         showToast(res.message, "success");
         await initApp();
+      } else {
+        showToast((res && res.message) || "Gagal menyimpan mata pelajaran.", "error");
+      }
+    }
+
+    /* --- E. UPLOAD & KETIK SOAL CEPAT (LANGSUNG TERBACA SISTEM) --- */
+    function renderFileUploadQuestionSection(allowedClasses) {
+      const subjects = STATE.bootstrap.subjects || [];
+      const mode = STATE.importInputMode || "KETIK";
+      return `
+        <div class="bg-white rounded-3xl p-6 shadow-md border border-sky-100 space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 class="font-kids text-xl font-black text-brand-navy">Ketik Soal Langsung & Upload Dokumen Soal</h3>
+              <p class="text-xs text-slate-500 mt-1">
+                Ketik atau tempel naskah soal secara langsung agar <strong>otomatis terbaca oleh sistem</strong>, atau unggah dokumen <strong>.DOCX / .PDF / .XLSX / .CSV</strong>.
+              </p>
+            </div>
+            <div class="flex rounded-2xl bg-sky-50 p-1 border border-sky-200">
+              <button type="button" onclick="switchImportInputMode('KETIK')" class="px-4 py-2 rounded-xl text-xs font-extrabold transition ${mode === "KETIK" ? "bg-brand-navy text-white shadow" : "text-slate-600 hover:text-brand-navy"}">
+                <i class="fa-solid fa-keyboard mr-1"></i> Ketik / Tempel Soal
+              </button>
+              <button type="button" onclick="switchImportInputMode('FILE')" class="px-4 py-2 rounded-xl text-xs font-extrabold transition ${mode === "FILE" ? "bg-brand-navy text-white shadow" : "text-slate-600 hover:text-brand-navy"}">
+                <i class="fa-solid fa-file-arrow-up mr-1"></i> Upload File Dokumen
+              </button>
+            </div>
+          </div>
+
+          <div class="grid sm:grid-cols-3 gap-3 bg-sky-50/70 p-4 rounded-2xl border border-sky-100">
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">1. Target Kelas</label>
+              <select id="up-kelas" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white">
+                ${allowedClasses.map(k => `<option value="${k}">Kelas ${k} (${ROMAN_CLASSES[k]})</option>`).join("")}
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">2. Mata Pelajaran</label>
+              <select id="up-mapel" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white">
+                ${subjects.map(m => `<option value="${escapeHtml(m.ID_MAPEL)}" data-nama="${escapeHtml(m.NAMA_MAPEL)}">${escapeHtml(m.NAMA_MAPEL)}</option>`).join("")}
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 mb-1">3. Materi / Bab</label>
+              <input type="text" id="up-materi" value="Latihan Soal" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold bg-white" />
+            </div>
+          </div>
+
+          ${mode === "KETIK" ? `
+            <div class="space-y-3 bg-slate-50/80 p-4 rounded-2xl border-2 border-sky-200">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <label class="text-xs font-extrabold text-brand-navy">
+                  <i class="fa-solid fa-wand-magic-sparkles text-brand-blue mr-1"></i> Ketik atau Tempel Soal di Bawah Ini (Otomatis Terbaca Real-Time):
+                </label>
+                <div class="flex flex-wrap gap-1.5">
+                  <button type="button" onclick="fillSampleManualQuestions()" class="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-extrabold">
+                    <i class="fa-solid fa-lightbulb mr-1"></i> Isi Contoh Format Soal
+                  </button>
+                  <button type="button" onclick="clearManualBulkQuestions()" class="px-3 py-1.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold">
+                    Bersihkan
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                <span class="font-bold text-slate-500 mr-1">Sisipkan Simbol:</span>
+                ${["½", "¼", "¾", "×", "÷", "√", "²", "³", "°", "≠", "≤", "≥", "بِسْمِ اللَّهِ"].map(sym => `
+                  <button type="button" onclick="insertSymbolToBulkTextarea('${sym}')" class="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:border-brand-blue text-brand-navy font-bold">${sym}</button>
+                `).join("")}
+              </div>
+
+              <textarea
+                id="manual-bulk-q-text"
+                rows="8"
+                oninput="handleLiveManualTextParse(this.value)"
+                placeholder="Ketik soal bernomor di sini, contoh:&#10;1. Hasil dari 25 + 17 adalah ...&#10;A. 32&#10;B. 42&#10;C. 52&#10;D. 40&#10;Kunci: B&#10;&#10;2. Matahari terbit dari sebelah timur. (Benar/Salah)&#10;Kunci: BENAR"
+                class="w-full p-4 rounded-2xl border-2 border-brand-blue/40 focus:border-brand-blue bg-white text-sm font-kids font-semibold leading-relaxed outline-none"
+              >${escapeHtml(STATE.manualBulkDraftText || "")}</textarea>
+
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                <span>Format otomatis: Nomor soal (<code>1.</code>), Pilihan (<code>A. B. C. D.</code>), dan Jawaban (<code>Kunci: B</code> / <code>Kunci: BENAR</code> / <code>Kunci: jawaban isian</code>).</span>
+                <button type="button" onclick="handleLiveManualTextParse(document.getElementById('manual-bulk-q-text').value, true)" class="px-4 py-2 rounded-xl bg-brand-blue hover:bg-brand-navy text-white text-xs font-extrabold shadow">
+                  <i class="fa-solid fa-bolt mr-1"></i> Baca & Perbarui Pratinjau
+                </button>
+              </div>
+            </div>
+          ` : `
+            <div class="p-5 rounded-2xl border-2 border-dashed border-sky-300 bg-sky-50/40 text-center space-y-3">
+              <div class="w-12 h-12 rounded-2xl bg-brand-navy text-brand-yellow flex items-center justify-center text-xl mx-auto">
+                <i class="fa-solid fa-file-word"></i>
+              </div>
+              <div>
+                <p class="font-kids font-black text-brand-navy text-sm">Pilih File Soal (.DOCX, .PDF, .XLSX, .CSV)</p>
+                <p class="text-xs text-slate-500">Sistem akan otomatis membaca isi dokumen dan menampilkannya di pratinjau bawah.</p>
+              </div>
+              <div class="flex flex-wrap items-center justify-center gap-3">
+                <label class="px-5 py-2.5 rounded-2xl bg-brand-navy hover:bg-brand-blue text-white text-xs font-extrabold cursor-pointer shadow-lg">
+                  <i class="fa-solid fa-folder-open mr-1"></i> Pilih & Baca File Soal
+                  <input type="file" accept=".docx,.pdf,.xlsx,.xls,.csv" onchange="processQuestionDocumentUpload(this)" class="hidden" />
+                </label>
+                <button type="button" onclick="downloadQuestionTemplateExcel()" class="px-4 py-2.5 rounded-2xl bg-white border border-slate-200 text-brand-blue text-xs font-extrabold hover:bg-sky-50">
+                  <i class="fa-solid fa-download mr-1"></i> Unduh Template Excel
+                </button>
+              </div>
+              <label class="inline-flex items-center gap-2 text-xs font-bold text-slate-600 pt-1">
+                <input type="checkbox" id="up-archive-drive" checked class="accent-brand-navy" />
+                <span>Arsipkan juga file asli ke folder <strong>BANK_SOAL</strong> di Google Drive</span>
+              </label>
+            </div>
+          `}
+
+          <div id="parsed-questions-preview" class="space-y-3">
+            ${renderParsedQuestionsPreview()}
+          </div>
+        </div>
+      `;
+    }
+
+    function switchImportInputMode(newMode) {
+      STATE.importInputMode = newMode;
+      render();
+    }
+
+    function insertSymbolToBulkTextarea(sym) {
+      const ta = document.getElementById("manual-bulk-q-text");
+      if (!ta) return;
+      const start = ta.selectionStart || ta.value.length;
+      const end = ta.selectionEnd || ta.value.length;
+      ta.value = ta.value.substring(0, start) + sym + ta.value.substring(end);
+      ta.focus();
+      handleLiveManualTextParse(ta.value);
+    }
+
+    function fillSampleManualQuestions() {
+      const sample =
+        "1. Hasil dari 24 + 18 adalah ...\n" +
+        "A. 32\n" +
+        "B. 42\n" +
+        "C. 52\n" +
+        "D. 44\n" +
+        "Kunci: B\n\n" +
+        "2. Sila pertama Pancasila dilambangkan dengan gambar ...\n" +
+        "A. Pohon Beringin\n" +
+        "B. Rantai Emas\n" +
+        "C. Bintang Tunggal\n" +
+        "D. Kepala Banteng\n" +
+        "Kunci: C\n\n" +
+        "3. Air yang dipanaskan terus-menerus akan berubah wujud menjadi uap. (Benar/Salah)\n" +
+        "Kunci: BENAR";
+      const ta = document.getElementById("manual-bulk-q-text");
+      if (ta) ta.value = sample;
+      handleLiveManualTextParse(sample, true);
+    }
+
+    function clearManualBulkQuestions() {
+      STATE.manualBulkDraftText = "";
+      STATE.parsedImportQuestions = [];
+      const ta = document.getElementById("manual-bulk-q-text");
+      if (ta) ta.value = "";
+      const box = document.getElementById("parsed-questions-preview");
+      if (box) box.innerHTML = "";
+    }
+
+    function handleLiveManualTextParse(rawText, notify = false) {
+      STATE.manualBulkDraftText = rawText;
+      const parsed = parseRawTextToQuestions(rawText || "");
+      STATE.parsedImportQuestions = parsed;
+      const container = document.getElementById("parsed-questions-preview");
+      if (container) {
+        container.innerHTML = renderParsedQuestionsPreview();
+      }
+      if (notify) {
+        if (parsed.length > 0) {
+          showToast(`Berhasil membaca ${parsed.length} soal! Silakan periksa lalu klik "Setujui & Simpan Semua".`, "success");
+        } else {
+          showToast("Belum terbaca pola soal bernomor (contoh: 1. Pertanyaan ... A. ... B. ... Kunci: A).", "warning");
+        }
       }
     }
 
@@ -3035,60 +3406,6 @@
       });
     }
 
-    /* --- E. UPLOAD SOAL DARI FILE (DOCX, PDF, XLSX, CSV + OCR) --- */
-    function renderFileUploadQuestionSection(allowedClasses) {
-      const subjects = STATE.bootstrap.subjects || [];
-      return `
-        <div class="bg-white rounded-3xl p-6 shadow-md border border-sky-100 space-y-5">
-          <div>
-            <h3 class="font-kids text-xl font-black text-brand-navy">Upload & Ekstraksi Soal dari Dokumen</h3>
-            <p class="text-xs text-slate-500 mt-1">
-              Mendukung file <strong>.DOCX</strong> (Word), <strong>.PDF</strong> (Teks & Scan OCR), <strong>.XLSX</strong> (Excel), dan <strong>.CSV</strong>. Hasil ekstraksi akan ditampilkan untuk Anda periksa sebelum disimpan ke Bank Soal.
-            </p>
-          </div>
-
-          <div class="grid sm:grid-cols-4 gap-3 bg-sky-50/70 p-4 rounded-2xl border border-sky-100">
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Target Kelas</label>
-              <select id="up-kelas" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white">
-                ${allowedClasses.map(k => `<option value="${k}">Kelas ${k}</option>`).join("")}
-              </select>
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Mata Pelajaran</label>
-              <select id="up-mapel" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-bold bg-white">
-                ${subjects.map(m => `<option value="${escapeHtml(m.ID_MAPEL)}" data-nama="${escapeHtml(m.NAMA_MAPEL)}">${escapeHtml(m.NAMA_MAPEL)}</option>`).join("")}
-              </select>
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-slate-700 mb-1">Materi</label>
-              <input type="text" id="up-materi" value="Latihan Soal" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold bg-white" />
-            </div>
-            <div class="flex items-end">
-              <label class="w-full py-2 px-3 rounded-xl bg-brand-navy hover:bg-brand-blue text-white text-xs font-extrabold text-center cursor-pointer shadow">
-                <i class="fa-solid fa-folder-open mr-1"></i> Pilih File Soal
-                <input type="file" accept=".docx,.pdf,.xlsx,.xls,.csv" onchange="processQuestionDocumentUpload(this)" class="hidden" />
-              </label>
-            </div>
-          </div>
-
-          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <label class="inline-flex items-center gap-2 font-bold text-slate-600">
-              <input type="checkbox" id="up-archive-drive" checked class="accent-brand-navy" />
-              <span>Arsipkan juga file asli ke folder <strong>BANK_SOAL</strong> di Google Drive</span>
-            </label>
-            <button onclick="downloadQuestionTemplateExcel()" class="text-brand-blue font-extrabold hover:underline">
-              <i class="fa-solid fa-download mr-1"></i> Unduh Template Excel Soal
-            </button>
-          </div>
-
-          <div id="parsed-questions-preview" class="space-y-3">
-            ${renderParsedQuestionsPreview()}
-          </div>
-        </div>
-      `;
-    }
-
     function downloadQuestionTemplateExcel() {
       const ws = XLSX.utils.json_to_sheet([
         {
@@ -3181,39 +3498,67 @@
     }
 
     function parseRawTextToQuestions(rawText) {
-      const normalized = rawText.replace(/\r/g, "\n");
-      const blocks = normalized.split(/\n(?=\d+[\.\)]\s)/);
+      const normalized = String(rawText || "").replace(/\r/g, "\n");
+      const blocks = normalized.split(/\n(?=\s*(?:No\.?\s*)?\d+[\.\)\-]\s+)/i);
       const results = [];
 
       blocks.forEach(block => {
         const clean = block.trim();
-        if (!/^\d+[\.\)]\s/.test(clean)) return;
+        if (!/^(?:No\.?\s*)?\d+[\.\)\-]\s+/i.test(clean)) return;
 
-        const withoutNum = clean.replace(/^\d+[\.\)]\s*/, "");
-        const kunciMatch = withoutNum.match(/(?:Kunci|Jawaban)\s*[:\-]\s*([A-Ea-e])/i);
-        const kunci = kunciMatch ? kunciMatch[1].toUpperCase() : "A";
-        const body = withoutNum.replace(/(?:Kunci|Jawaban)\s*[:\-]\s*[A-Ea-e].*/i, "").trim();
+        const withoutNum = clean.replace(/^(?:No\.?\s*)?\d+[\.\)\-]\s*/i, "");
+        const kunciMatch = withoutNum.match(/(?:Kunci\s*Jawaban|Kunci|Jawaban|Jawab|KJ)\s*[:\-=]\s*([^\n]+)/i);
+        const rawKunci = kunciMatch ? kunciMatch[1].trim() : "";
+        const body = withoutNum.replace(/(?:Kunci\s*Jawaban|Kunci|Jawaban|Jawab|KJ)\s*[:\-=]\s*[^\n]+/ig, "").trim();
 
-        const optAMatch = body.split(/\n?\s*A[\.\)]\s+/);
+        const optAMatch = body.split(/(?:\n|\s{2,})(?=\*?A[\.\)]\s+)/i);
         if (optAMatch.length >= 2) {
           const qText = optAMatch[0].trim();
-          const rest = "A. " + optAMatch.slice(1).join(" A. ");
+          const rest = optAMatch.slice(1).join("\n");
           const opts = [];
-          ["A", "B", "C", "D"].forEach((letter, idx) => {
-            const nextLetter = ["B", "C", "D", "E"][idx];
-            const regex = new RegExp(letter + "[\\.\\)]\\s+([\\s\\S]*?)(?=(?:\\s+" + nextLetter + "[\\.\\)]\\s+)|$)");
+          let detectedStarKey = "";
+
+          ["A", "B", "C", "D", "E"].forEach((letter, idx) => {
+            const nextLetters = ["B", "C", "D", "E"].slice(idx).join("|");
+            const endPattern = nextLetters ? `(?=(?:\\n|\\s{2,})\\*?(?:${nextLetters})[\\.\\)]\\s+|$)` : `$`;
+            const regex = new RegExp(`(?:^|\\n|\\s{2,})(\\*?)${letter}[\\.\\)]\\s+([\\s\\S]*?)${endPattern}`, "i");
             const m = rest.match(regex);
-            if (m && m[1]) opts.push({ kode: letter, teks: m[1].trim() });
+            if (m && m[2]) {
+              if (m[1] === "*") detectedStarKey = letter;
+              opts.push({ kode: letter, teks: m[2].trim() });
+            }
           });
 
+          const cleanKey = (rawKunci || detectedStarKey || "A").replace(/[^A-Ea-e,]/g, "").toUpperCase() || "A";
+          const isMulti = cleanKey.includes(",");
+
           results.push({
-            JENIS_SOAL: opts.length >= 2 ? "PG" : "URAIAN",
+            JENIS_SOAL: opts.length >= 2 ? (isMulti ? "PGK" : "PG") : "URAIAN",
             PERTANYAAN: qText,
             OPSI_JSON: opts,
-            KUNCI_JAWABAN: kunci,
+            KUNCI_JAWABAN: cleanKey,
             BOBOT: 1
           });
-        } else {
+        } else if (rawKunci) {
+          const upperKey = rawKunci.toUpperCase();
+          if (upperKey === "BENAR" || upperKey === "SALAH") {
+            results.push({
+              JENIS_SOAL: "BS",
+              PERTANYAAN: body,
+              OPSI_JSON: [],
+              KUNCI_JAWABAN: upperKey,
+              BOBOT: 1
+            });
+          } else {
+            results.push({
+              JENIS_SOAL: "ISIAN",
+              PERTANYAAN: body,
+              OPSI_JSON: [],
+              KUNCI_JAWABAN: rawKunci,
+              BOBOT: 2
+            });
+          }
+        } else if (body.length > 0) {
           results.push({
             JENIS_SOAL: "URAIAN",
             PERTANYAAN: body,
@@ -4137,11 +4482,14 @@
               ${renderSchoolLogo("w-24 h-24")}
               <label class="px-4 py-2.5 rounded-xl bg-brand-blue hover:bg-brand-navy text-white text-xs font-extrabold cursor-pointer shadow">
                 <i class="fa-solid fa-cloud-arrow-up mr-1"></i> Unggah Logo Sekolah
-                <input type="file" accept="image/png,image/jpeg,image/webp" onchange="handleUploadSchoolLogo(this)" class="hidden" />
+                <input type="file" accept="image/*" onchange="handleUploadSchoolLogo(this)" class="hidden" />
               </label>
             </div>
-            <div class="p-3 rounded-2xl bg-slate-50 text-[11px] text-slate-600 space-y-1">
-              <p class="font-extrabold text-brand-navy">Endpoint Web App Aktif:</p>
+            <div class="p-3 rounded-2xl bg-slate-50 text-[11px] text-slate-600 space-y-2">
+              <div class="flex items-center justify-between">
+                <p class="font-extrabold text-brand-navy">Endpoint Web App Aktif:</p>
+                <button type="button" onclick="openApiConfigModal()" class="text-brand-blue font-extrabold hover:underline">Ubah URL</button>
+              </div>
               <p class="font-mono break-all text-[10px]">${escapeHtml(STATE.apiUrl)}</p>
             </div>
           </div>
@@ -4169,7 +4517,7 @@
     async function handleUploadSchoolLogo(input) {
       const file = input.files[0];
       if (!file) return;
-      const res = await uploadBrowserFileToDrive(file, "LOGO_SEKOLAH");
+      const res = await uploadBrowserFileToDrive(file, "LOGO_SEKOLAH", true);
       if (res && res.success) {
         showToast("Logo sekolah berhasil diperbarui!", "success");
         await initApp();
@@ -4179,22 +4527,75 @@
       input.value = "";
     }
 
-    function uploadBrowserFileToDrive(file, folderCategory) {
+    function compressImageToDataUrl(file, maxDim = 320) {
       return new Promise((resolve) => {
+        if (!file.type || !file.type.startsWith("image/") || file.type === "image/svg+xml") {
+          const reader = new FileReader();
+          reader.onload = (e) => resolve({ dataUrl: e.target.result, mimeType: file.type || "application/octet-stream" });
+          reader.onerror = () => resolve(null);
+          reader.readAsDataURL(file);
+          return;
+        }
         const reader = new FileReader();
-        reader.onload = async (e) => {
-          const base64Full = e.target.result;
-          const base64Data = base64Full.split(",")[1];
-          const res = await apiCall("uploadFileDrive", {
-            fileName: file.name,
-            mimeType: file.type || "application/octet-stream",
-            base64Data: base64Data,
-            folderCategory: folderCategory
-          }, { loadingText: "Mengunggah ke Google Drive..." });
-          resolve(res);
+        reader.onload = (e) => {
+          const img = new Image();
+          img.onload = () => {
+            let w = img.width;
+            let h = img.height;
+            if (w > maxDim || h > maxDim) {
+              if (w > h) { h = Math.round((h * maxDim) / w); w = maxDim; }
+              else { w = Math.round((w * maxDim) / h); h = maxDim; }
+            }
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve({ dataUrl: canvas.toDataURL("image/png", 0.9), mimeType: "image/png" });
+          };
+          img.onerror = () => resolve({ dataUrl: e.target.result, mimeType: file.type });
+          img.src = e.target.result;
         };
-        reader.onerror = () => resolve({ success: false, message: "Gagal membaca file lokal." });
+        reader.onerror = () => resolve(null);
         reader.readAsDataURL(file);
+      });
+    }
+
+    function uploadBrowserFileToDrive(file, folderCategory, isLogo = false) {
+      return new Promise(async (resolve) => {
+        let dataUrl = "";
+        let mimeType = file.type || "application/octet-stream";
+
+        if (isLogo) {
+          const compressed = await compressImageToDataUrl(file, 320);
+          if (!compressed) {
+            resolve({ success: false, message: "Gagal memproses file gambar logo." });
+            return;
+          }
+          dataUrl = compressed.dataUrl;
+          mimeType = compressed.mimeType;
+        } else {
+          dataUrl = await new Promise((r) => {
+            const reader = new FileReader();
+            reader.onload = (e) => r(e.target.result);
+            reader.onerror = () => r("");
+            reader.readAsDataURL(file);
+          });
+        }
+
+        if (!dataUrl) {
+          resolve({ success: false, message: "Gagal membaca file lokal." });
+          return;
+        }
+
+        const base64Data = dataUrl.split(",")[1];
+        const res = await apiCall("uploadFileDrive", {
+          fileName: file.name,
+          mimeType: mimeType,
+          base64Data: base64Data,
+          folderCategory: folderCategory
+        }, { loadingText: "Mengunggah ke Google Drive..." });
+        resolve(res);
       });
     }
 
